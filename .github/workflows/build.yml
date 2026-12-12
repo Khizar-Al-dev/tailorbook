@@ -1,0 +1,34 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip app source
+        run: |
+          mkdir -p app-src
+          unzip -o tailorbook-stage1.zip -d app-src
+      - name: Download Urdu font
+        run: |
+          mkdir -p app-src/assets/fonts
+          curl -L -o app-src/assets/fonts/NotoNastaliqUrdu-Regular.ttf "https://github.com/google/fonts/raw/main/ofl/notonastaliqurdu/NotoNastaliqUrdu%5Bwght%5D.ttf"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build APK
+        working-directory: app-src
+        run: |
+          flutter pub get
+          flutter analyze || true
+          flutter build apk --release --split-per-abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tailorbook-apk
+          path: app-src/build/app/outputs/flutter-apk/*.apk
