@@ -1,0 +1,392 @@
+rules_version = '2';
+
+// DarziKhata (darzikhata-e36b6) — paste into Firebase Console >
+// Firestore Database > Rules > Publish.
+//
+// Privacy: admin-facing documents carry the chosen display name only.
+// users/{uid}/backup/** is the owner's full data backup (v3.1 auto-sync):
+// ONLY the owner can read/write it — the admin cannot see customer data.
+// Access dates (trialEndsAt / subscriptionEndsAt) can be changed only by
+// the admin, or by a redeem-code transaction that simultaneously marks a
+// valid unused code as used by the same user (checked with getAfter).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    // Admin = the owner's Gmail AND verified. Without email_verified,
+    // anyone could register the admin Gmail in Firebase Auth first
+    // (there is no verification gate for normal users) and become admin.
+    // The verification link only ever reaches the real owner's inbox.
+    // Admin (v3.7): custom claim admin:true (set once via
+    // scripts/set-admin-claim.js), OR — migration fallback until the
+    // claim is set — the owner's verified Gmail. After the claim is
+    // confirmed working, the email branch can be removed so only the
+    // claim grants admin.
+    function isAdmin() {
+      return signedIn()
+        && (request.auth.token.get('admin', false) == true
+            || (request.auth.token.email == 'khizaralam243@gmail.com'
+                && request.auth.token.email_verified == true));
+    }
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+
+    function maxTime(userData, fallback) {
+      let sub = userData.get('subscriptionEndsAt', fallback);
+      let trial = userData.get('trialEndsAt', fallback);
+      let a = sub is timestamp && sub > fallback ? sub : fallback;
+      return trial is timestamp && trial > a ? trial : a;
+    }
+
+    // ---- users/{uid}: display name + access dates ---------------------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // First cloud login seeds the doc. Trial is capped at 31 days and
+      // a seeded subscription may not exceed the trial, so a modified
+      // app cannot grant itself free access at sign-up.
+      // Admin may also create the doc during approval (v3.9.2) when a
+      // paying user's doc is missing, with the same field limits plus
+      // a future subscription end date.
+      allow create: if (isAdmin()
+        && request.resource.data.keys().hasOnly(
+             ['displayName', 'createdAt', 'lastLoginAt',
+              'trialEndsAt', 'subscriptionEndsAt', 'accountType'])
+        && (!('accountType' in request.resource.data)
+            || request.resource.data.accountType in ['user', 'tailor'])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.subscriptionEndsAt is timestamp
+        && request.resource.data.subscriptionEndsAt > request.time)
+        || (isOwner(uid)
+        && request.resource.data.keys().hasOnly(
+             ['displayName', 'createdAt', 'lastLoginAt',
+              'trialEndsAt', 'subscriptionEndsAt', 'accountType'])
+        && (!('accountType' in request.resource.data)
+            || request.resource.data.accountType in ['user', 'tailor'])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastLoginAt == request.time
+        && request.resource.data.trialEndsAt is timestamp
+        && request.resource.data.trialEndsAt
+             <= request.time + duration.value(31, 'd')
+        && (request.resource.data.subscriptionEndsAt == null
+            || (request.resource.data.subscriptionEndsAt is timestamp
+                && request.resource.data.subscriptionEndsAt
+                     <= request.resource.data.trialEndsAt)));
+
+      // Owner may update profile fields only. Access dates: admin only,
+      // except the redeem path below.
+      // Account type (v4.0): legacy docs without accountType are tailor
+      // accounts. Owner may fill it in / keep it, or move user -> tailor
+      // (with a fresh capped trial). Tailor -> user is never allowed.
+      allow update: if isAdmin()
+        || (isOwner(uid)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['displayName', 'lastLoginAt', 'accountType'])
+            && (request.resource.data.get('accountType', 'tailor')
+                  == resource.data.get('accountType', 'tailor')
+                || (resource.data.get('accountType', 'tailor') == 'user'
+                    && request.resource.data.accountType == 'tailor')))
+        || (isOwner(uid)
+            && resource.data.get('accountType', 'tailor') == 'user'
+            && request.resource.data.accountType == 'tailor'
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['accountType', 'displayName', 'trialEndsAt',
+                           'lastLoginAt'])
+            && request.resource.data.displayName is string
+            && request.resource.data.displayName.size() >= 1
+            && request.resource.data.displayName.size() <= 80
+            && request.resource.data.trialEndsAt is timestamp
+            && request.resource.data.trialEndsAt
+                 <= request.time + duration.value(31, 'd')
+            && request.resource.data.trialEndsAt
+                 >= request.time - duration.value(32, 'd'))
+        || (isOwner(uid)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['subscriptionEndsAt', 'lastRedeemedCode'])
+            && request.resource.data.lastRedeemedCode is string
+            // The same transaction must mark that code used by this user,
+            // and it must have been unused before.
+            && getAfter(/databases/$(database)/documents/redeemCodes/$(request.resource.data.lastRedeemedCode)).data.usedByUid == uid
+            && get(/databases/$(database)/documents/redeemCodes/$(request.resource.data.lastRedeemedCode)).data.usedByUid == null
+            // New end date may extend the later of (now, old sub, trial)
+            // by at most the code's granted days (+1 day clock slack).
+            && request.resource.data.subscriptionEndsAt
+                 <= maxTime(resource.data, request.time)
+                    + duration.value(
+                        get(/databases/$(database)/documents/redeemCodes/$(request.resource.data.lastRedeemedCode)).data.daysGranted + 1, 'd'));
+
+      // Delete is admin-only: if owners could delete their user doc,
+      // they could recreate it and farm a fresh 31-day trial forever.
+      allow delete: if isAdmin();
+
+      // ---- users/{uid}/backup/{doc}: full data auto-backup (v3.1) -----
+      // meta + chunk_0..N docs. Owner only — admin is deliberately NOT
+      // allowed, so customer/measurement data stays private to the tailor.
+      match /backup/{doc} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && doc.matches('meta|chunk_[0-9]+')
+          && request.resource.data.keys().size() <= 20
+          && (!('data' in request.resource.data)
+              || (request.resource.data.data is string
+                  && request.resource.data.data.size() <= 450000));
+      }
+    }
+
+
+    // ---- tailorProfiles/{uid}: public tailor listing (v4.0) -----------
+    // Signed-in users read listed profiles to find nearby tailors.
+    // A profile is listed only while locationShared is true; turning it
+    // off also clears the coordinates (app side). No Gmail/password is
+    // ever stored here. Ratings: one doc per customer, aggregate moves
+    // in the same transaction (checked both ways below).
+    match /tailorProfiles/{uid} {
+      function validProfile(data) {
+        return data.displayName is string
+          && data.displayName.size() >= 1
+          && data.displayName.size() <= 80
+          && data.shopName is string && data.shopName.size() <= 80
+          && data.mobile is string && data.mobile.size() <= 20
+          && data.city is string && data.city.size() <= 60
+          && data.province is string && data.province.size() <= 60
+          && (data.profileImageBase64 == null
+              || (data.profileImageBase64 is string
+                  && data.profileImageBase64.size() <= 220000))
+          && data.workImagesBase64 is list
+          && data.workImagesBase64.size() <= 6
+          && data.locationShared is bool
+          && (data.latitude == null
+              || (data.latitude is number
+                  && data.latitude >= -90 && data.latitude <= 90))
+          && (data.longitude == null
+              || (data.longitude is number
+                  && data.longitude >= -180 && data.longitude <= 180))
+          && data.updatedAt == request.time;
+      }
+      function profileKeys() {
+        return ['displayName', 'shopName', 'mobile', 'city', 'province',
+                'profileImageBase64', 'workImagesBase64',
+                'locationShared', 'latitude', 'longitude', 'updatedAt'];
+      }
+      // Aggregate math for a rating transaction by the signed-in rater.
+      function validRatingAggregate() {
+        let ratingPath =
+          /databases/$(database)/documents/tailorProfiles/$(uid)/ratings/$(request.auth.uid);
+        let newStars = getAfter(ratingPath).data.stars;
+        return newStars is int && newStars >= 1 && newStars <= 5
+          && request.resource.data.updatedAt == request.time
+          && ((!exists(ratingPath)
+               && request.resource.data.ratingSum
+                    == resource.data.ratingSum + newStars
+               && request.resource.data.ratingCount
+                    == resource.data.ratingCount + 1)
+              || (exists(ratingPath)
+                  && request.resource.data.ratingSum
+                       == resource.data.ratingSum
+                          - get(ratingPath).data.stars + newStars
+                  && request.resource.data.ratingCount
+                       == resource.data.ratingCount));
+      }
+
+      allow read: if signedIn();
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(
+             profileKeys().concat(['ratingSum', 'ratingCount']))
+        && request.resource.data.ratingSum == 0
+        && request.resource.data.ratingCount == 0
+        && validProfile(request.resource.data);
+
+      allow update: if (isOwner(uid)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(profileKeys())
+            && validProfile(request.resource.data))
+        || (signedIn() && request.auth.uid != uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['ratingSum', 'ratingCount', 'updatedAt'])
+            && validRatingAggregate());
+
+      allow delete: if isOwner(uid) || isAdmin();
+
+      match /ratings/{raterUid} {
+        // The rating write must move the profile aggregate in the same
+        // transaction, so a rating can never exist without its stars
+        // counted (and vice versa).
+        function validAggregateAfter(stars) {
+          let profilePath =
+            /databases/$(database)/documents/tailorProfiles/$(uid);
+          let before = get(profilePath).data;
+          let after = getAfter(profilePath).data;
+          return exists(profilePath)
+            && ((resource == null
+                 && after.ratingSum == before.ratingSum + stars
+                 && after.ratingCount == before.ratingCount + 1)
+                || (resource != null
+                    && after.ratingSum
+                         == before.ratingSum - resource.data.stars + stars
+                    && after.ratingCount == before.ratingCount));
+        }
+
+        allow read: if isAdmin()
+          || (signedIn() && request.auth.uid == raterUid);
+        allow create, update: if signedIn()
+          && request.auth.uid == raterUid
+          && raterUid != uid
+          && request.resource.data.keys().hasOnly(['stars', 'updatedAt'])
+          && request.resource.data.stars is int
+          && request.resource.data.stars >= 1
+          && request.resource.data.stars <= 5
+          && request.resource.data.updatedAt == request.time
+          && validAggregateAfter(request.resource.data.stars);
+        allow delete: if isAdmin()
+          || (signedIn() && request.auth.uid == raterUid);
+      }
+    }
+
+
+    // ---- paymentRequests/{id}: TID verification -----------------------
+    match /paymentRequests/{id} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if signedIn()
+        && id == 'tid_' + request.resource.data.tid
+        && getAfter(/databases/$(database)/documents/tidIndex/$(request.resource.data.tid)).data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.appealCount == 0
+        && request.resource.data.appealNote == ''
+        && request.resource.data.amount in [150, 1550]
+        && ((request.resource.data.amount == 150
+               && request.resource.data.plan == 'monthly')
+            || (request.resource.data.amount == 1550
+               && request.resource.data.plan == 'yearly'))
+        && request.resource.data.tid is string
+        && request.resource.data.tid.matches('[A-Z0-9]{8,20}')
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.keys().hasOnly(
+             ['uid', 'displayName', 'tid', 'amount', 'plan', 'status',
+              'createdAt', 'appealNote', 'appealCount']);
+
+      // Admin decides. Owner may only appeal a rejected request, touching
+      // appeal fields only, at most twice.
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.uid == request.auth.uid
+            && resource.data.status == 'rejected'
+            && request.resource.data.status == 'appeal'
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['status', 'appealNote', 'appealImageBase64',
+                           'appealAt', 'appealCount'])
+            && request.resource.data.appealCount
+                 == resource.data.get('appealCount', 0) + 1
+            && request.resource.data.appealCount <= 2
+            && request.resource.data.appealNote is string
+            && request.resource.data.appealNote.size() <= 2000
+            && (request.resource.data.appealImageBase64 == null
+                || (request.resource.data.appealImageBase64 is string
+                    && request.resource.data.appealImageBase64.size()
+                         <= 700000)));
+
+      allow delete: if false;
+    }
+
+    // ---- tidIndex/{tid}: one receipt, one request, globally -----------
+    // Create-only. Single-doc get is allowed so the submit transaction can
+    // check existence; listing (which would expose all TIDs) is admin-only.
+    match /tidIndex/{tid} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && getAfter(/databases/$(database)/documents/paymentRequests/$('tid_' + tid)).data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/paymentRequests/$('tid_' + tid)).data.tid == tid;
+      allow update, delete: if false;
+    }
+
+    // ---- helpMessages/{id}: private reviews ---------------------------
+    match /helpMessages/{id} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 1
+        && request.resource.data.message.size() <= 2000
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(
+             ['uid', 'displayName', 'message', 'createdAt']);
+      allow update, delete: if false;
+    }
+
+    // ---- redeemCodes/{code}: admin creates, single-use redeem ---------
+    // Single-doc get is allowed so a user can redeem by exact code;
+    // listing all codes is admin-only. Guessing is throttled in the app
+    // (5 fails = 1 hour lock) and codes have ~10^11 combinations.
+    match /redeemCodes/{code} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.daysGranted in [30, 60, 90]
+        && request.resource.data.usedByUid == null
+        && request.resource.data.usedByDisplayName == null
+        && request.resource.data.usedAt == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(
+             ['daysGranted', 'createdAt', 'usedByUid',
+              'usedByDisplayName', 'usedAt']);
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.usedByUid == null
+            && resource.data.usedAt == null
+            && request.resource.data.usedByUid == request.auth.uid
+            && request.resource.data.usedAt == request.time
+            && request.resource.data.usedByDisplayName is string
+            && request.resource.data.usedByDisplayName.size() <= 80
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['usedByUid', 'usedByDisplayName', 'usedAt']));
+      allow delete: if isAdmin();
+    }
+
+    // ---- config/app: payment number + prices (v3.7) -------------------
+    // Any signed-in user may READ (the app falls back to built-in
+    // values if this doc does not exist). Only admin may write, with
+    // strict field validation.
+    match /config/{doc} {
+      allow read: if signedIn() && doc == 'app';
+      allow create, update: if isAdmin() && doc == 'app'
+        && request.resource.data.keys().hasOnly(
+             ['paymentNumber', 'monthlyPrice', 'yearlyPrice', 'updatedAt'])
+        && request.resource.data.paymentNumber is string
+        && request.resource.data.paymentNumber.matches('[0-9]{10,15}')
+        && request.resource.data.monthlyPrice is int
+        && request.resource.data.monthlyPrice > 0
+        && request.resource.data.monthlyPrice < 100000
+        && request.resource.data.yearlyPrice is int
+        && request.resource.data.yearlyPrice > 0
+        && request.resource.data.yearlyPrice < 1000000;
+      allow delete: if false;
+    }
+
+    // Everything else is denied.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
