@@ -12,7 +12,7 @@ jobs:
       - name: Unzip app source
         run: |
           mkdir -p app-src
-          unzip -o tailorbook-v406.zip -d app-src
+          unzip -o tailorbook-v407.zip -d app-src
       - name: Download Urdu font
         run: |
           mkdir -p app-src/assets/fonts
