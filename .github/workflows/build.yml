@@ -12,7 +12,7 @@ jobs:
       - name: Unzip app source
         run: |
           mkdir -p app-src
-          unzip -o tailorbook-v402.zip -d app-src
+          unzip -o tailorbook-v403.zip -d app-src
       - name: Download Urdu font
         run: |
           mkdir -p app-src/assets/fonts
@@ -38,5 +38,5 @@ jobs:
           APK=$(find app-src/build/app/outputs/flutter-apk -name '*arm64*release*.apk' | head -n 1)
           echo "APK: $APK"
           ls -lh "$APK"
-          gh release create v4.0.2-temp --title temp --notes temp || true
-          gh release upload v4.0.2-temp "$APK" --clobber
+          gh release create v4.0.3-temp --title temp --notes temp || true
+          gh release upload v4.0.3-temp "$APK" --clobber
