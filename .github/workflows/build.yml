@@ -12,7 +12,7 @@ jobs:
       - name: Unzip app source
         run: |
           mkdir -p app-src
-          unzip -o tailorbook-v421.zip -d app-src
+          unzip -o tailorbook-v422.zip -d app-src
       - name: Download Urdu font
         run: |
           mkdir -p app-src/assets/fonts
@@ -41,5 +41,5 @@ jobs:
           grep -E '^version:' app-src/pubspec.yaml || true
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort | tail -n 1)
           "$AAPT" dump badging "$APK" | head -n 5 || true
-          gh release create v4.2.1-temp --title temp --notes temp || true
-          gh release upload v4.2.1-temp "$APK" --clobber
+          gh release create v4.2.2-temp --title temp --notes temp || true
+          gh release upload v4.2.2-temp "$APK" --clobber
