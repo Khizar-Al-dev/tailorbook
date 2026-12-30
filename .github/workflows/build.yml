@@ -12,7 +12,7 @@ jobs:
       - name: Unzip app source
         run: |
           mkdir -p app-src
-          unzip -o tailorbook-v425.zip -d app-src
+          unzip -o tailorbook-v426.zip -d app-src
       - name: Download Urdu font
         run: |
           mkdir -p app-src/assets/fonts
@@ -35,5 +35,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v4.2.5-temp --title "MyTailor v4.2.5" --notes "Temporary download" || true
-          gh release upload v4.2.5-temp app-src/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk --clobber
+          gh release create v4.2.6-temp --title "MyTailor v4.2.6" --notes "Temporary download" || true
+          gh release upload v4.2.6-temp app-src/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk --clobber
